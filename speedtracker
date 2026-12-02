@@ -1,0 +1,187 @@
+
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+APP_DIR="/opt/speedtracker"
+COMPOSE_FILE="$APP_DIR/compose.yaml"
+CONTAINER="speedtracker-app"
+PORT="8088"
+
+GREEN='\033[0;32m'
+RED='\033[0;31m'
+NC='\033[0m'
+
+info() { echo -e "${GREEN}[SpeedTracker]${NC} $*"; }
+error() { echo -e "${RED}[Fehler]${NC} $*" >&2; }
+
+require_root() {
+    if [[ "$EUID" -ne 0 ]]; then
+        error "Bitte mit sudo ausführen."
+        exit 1
+    fi
+}
+
+check_docker() {
+    command -v docker >/dev/null 2>&1 || {
+        error "Docker ist nicht installiert."
+        exit 1
+    }
+
+    docker compose version >/dev/null 2>&1 || {
+        error "Docker Compose ist nicht verfügbar."
+        exit 1
+    }
+}
+
+install_tracker() {
+    require_root
+    check_docker
+
+    mkdir -p "$APP_DIR/config"
+
+    if [[ ! -f "$APP_DIR/.env" ]]; then
+        PUID="${SUDO_UID:-1000}"
+        PGID="${SUDO_GID:-1000}"
+        IP="$(hostname -I | awk '{print $1}')"
+        IP="${IP:-127.0.0.1}"
+        APP_KEY="base64:$(openssl rand -base64 32)"
+
+        cat > "$APP_DIR/.env" <<EOF
+PUID=$PUID
+PGID=$PGID
+TZ=Europe/Berlin
+DISPLAY_TIMEZONE=Europe/Berlin
+APP_URL=http://$IP:$PORT
+APP_KEY=$APP_KEY
+EOF
+        chmod 600 "$APP_DIR/.env"
+    fi
+
+    cat > "$COMPOSE_FILE" <<'EOF'
+services:
+  speedtest-tracker:
+    image: lscr.io/linuxserver/speedtest-tracker:latest
+    container_name: speedtracker-app
+    restart: unless-stopped
+    ports:
+      - "8088:80"
+    env_file:
+      - .env
+    environment:
+      DB_CONNECTION: sqlite
+      SPEEDTEST_SCHEDULE: "*/15 * * * *"
+      SPEEDTEST_SERVERS: ""
+      PRUNE_RESULTS_OLDER_THAN: "0"
+    volumes:
+      - ./config:/config
+EOF
+
+    cd "$APP_DIR"
+
+    info "Lade Speedtest Tracker herunter..."
+    docker compose pull
+
+    info "Starte SpeedTracker..."
+    docker compose up -d
+
+    echo
+    info "Installation erfolgreich!"
+    echo "Dashboard: http://$(hostname -I | awk '{print $1}'):$PORT"
+}
+
+start_tracker() {
+    require_root
+    cd "$APP_DIR"
+    docker compose up -d
+    info "SpeedTracker gestartet."
+}
+
+stop_tracker() {
+    require_root
+    cd "$APP_DIR"
+    docker compose stop
+    info "SpeedTracker gestoppt."
+}
+
+restart_tracker() {
+    require_root
+    cd "$APP_DIR"
+    docker compose restart
+    info "SpeedTracker neu gestartet."
+}
+
+status_tracker() {
+    require_root
+    cd "$APP_DIR"
+    docker compose ps
+}
+
+update_tracker() {
+    require_root
+    check_docker
+    cd "$APP_DIR"
+    docker compose pull
+    docker compose up -d
+    info "SpeedTracker aktualisiert."
+}
+
+logs_tracker() {
+    require_root
+    cd "$APP_DIR"
+    docker compose logs --tail=100 -f
+}
+
+uninstall_tracker() {
+    require_root
+
+    if [[ ! -f "$COMPOSE_FILE" ]]; then
+        error "SpeedTracker ist nicht installiert."
+        exit 1
+    fi
+
+    echo "Die Anwendung wird entfernt."
+    echo "Deine Messdaten im Ordner $APP_DIR/config bleiben erhalten."
+    read -r -p "Wirklich deinstallieren? (j/N): " answer
+
+    if [[ "$answer" == "j" || "$answer" == "J" ]]; then
+        cd "$APP_DIR"
+        docker compose down
+        rm -f "$COMPOSE_FILE" "$APP_DIR/.env"
+        info "Deinstallation abgeschlossen. Messdaten bleiben erhalten."
+    else
+        info "Deinstallation abgebrochen."
+    fi
+}
+
+show_help() {
+    echo "SpeedTracker - Raspberry Pi Internet Monitor"
+    echo
+    echo "Verwendung: speedtracker BEFEHL"
+    echo
+    echo "  install    Installiert SpeedTracker"
+    echo "  start      Startet die Anwendung"
+    echo "  stop       Stoppt die Anwendung"
+    echo "  restart    Startet neu"
+    echo "  status     Zeigt den Status"
+    echo "  update     Aktualisiert die Anwendung"
+    echo "  logs       Zeigt die Protokolle"
+    echo "  uninstall  Deinstalliert die Anwendung"
+    echo "  help       Zeigt diese Hilfe"
+}
+
+case "${1:-help}" in
+    install) install_tracker ;;
+    start) start_tracker ;;
+    stop) stop_tracker ;;
+    restart) restart_tracker ;;
+    status) status_tracker ;;
+    update) update_tracker ;;
+    logs) logs_tracker ;;
+    uninstall) uninstall_tracker ;;
+    help|-h|--help) show_help ;;
+    *)
+        error "Unbekannter Befehl: $1"
+        show_help
+        exit 1
+        ;;
+esac
